@@ -6,9 +6,13 @@ token*.json
 .env
 .env.*
 links.txt
+selection.json
 upload.json
 *.zh.json
+*.en.json
+*.auto.json
 downloads/
+mdm-logs/
 batches/
 output/
 .venv/

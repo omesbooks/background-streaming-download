@@ -8,7 +8,11 @@ param(
 
     [string]$EdgeProfile,
 
-    [uri]$PreviouslyDetectedMp4
+    [uri]$PreviouslyDetectedMp4,
+
+    [string]$DirectMdmCli,
+
+    [switch]$PreferEmbeddedPlayer
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,6 +23,7 @@ if ($Url.Scheme -ne 'https' -or $Url.Host -notin @('www.douyin.com', 'douyin.com
 $videoId = [regex]::Match($Url.AbsolutePath, '^/video/([0-9]+)').Groups[1].Value
 $clip = "https://www.douyin.com/video/$videoId"
 if ($PreviouslyDetectedMp4) {
+    if ($PreferEmbeddedPlayer) { throw 'Choose either the embedded player or a previously detected MP4.' }
     if ($PreviouslyDetectedMp4.Scheme -ne 'https' -or $PreviouslyDetectedMp4.UserInfo) {
         throw 'The previously detected MP4 must use an HTTPS address without credentials.'
     }
@@ -26,6 +31,12 @@ if ($PreviouslyDetectedMp4) {
 }
 if ($EdgeProfile -and $EdgeProfile -notmatch '^(Default|Profile [0-9]+)$') {
     throw 'Use the Edge profile folder name, such as Default or Profile 1.'
+}
+if ($DirectMdmCli) {
+    if ($PreviouslyDetectedMp4 -or -not (Test-Path -LiteralPath $DirectMdmCli -PathType Leaf)) {
+        throw 'Direct MDM transfer requires an available MDM CLI and media detected from the open clip.'
+    }
+    $DirectMdmCli = (Resolve-Path -LiteralPath $DirectMdmCli).Path
 }
 
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
@@ -62,6 +73,12 @@ $addressCondition = [System.Windows.Automation.PropertyCondition]::new(
 )
 $listCondition = [System.Windows.Automation.PropertyCondition]::new(
     [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'media-list'
+)
+$pageTabCondition = [System.Windows.Automation.PropertyCondition]::new(
+    [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'tab-page'
+)
+$pagePanelCondition = [System.Windows.Automation.PropertyCondition]::new(
+    [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'panel-page'
 )
 $edgeTabCondition = [System.Windows.Automation.PropertyCondition]::new(
     [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'view_24'
@@ -201,8 +218,41 @@ function Find-FullMp4($Window, [switch]$AllowSizeFallback) {
 }
 
 function Find-ExtensionButton($Window) {
-    @(Find-Button $Window '^(Mister Download Manager|Connected to Mister Download Manager)(\b|$)') |
+    @(Find-Button $Window '^(?:(?:Connected to|Update) )?Mister Download Manager(\b|$)') |
         Select-Object -First 1
+}
+
+function Show-MdmPageMedia($Window) {
+    $tab = $Window.FindFirst($descendants, $pageTabCondition)
+    if ($tab -and -not $Window.FindFirst($descendants, $pagePanelCondition)) {
+        $selection = $null
+        if ($tab.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$selection)) {
+            $selection.Select()
+        } else {
+            Invoke-MdmControl $tab
+        }
+    }
+    if ($tab -or $Window.FindFirst($descendants, $listCondition)) { return $true }
+    return $false
+}
+
+function Open-MdmPopup($Window) {
+    $extension = Find-ExtensionButton $Window
+    if (-not $extension) {
+        $extensions = @(Find-Button $Window '^(Extensions|ส่วนขยาย)(\s|$)') | Select-Object -First 1
+        if (-not $extensions) { throw 'The Extensions toolbar control was not found in Edge.' }
+        Invoke-MdmControl $extensions
+        $browserPid = $Window.Current.ProcessId
+        $extension = Wait-MdmValue {
+            foreach ($popup in Get-AppWindows 'msedge') {
+                if ($popup.Current.ProcessId -eq $browserPid) {
+                    $item = Find-ExtensionButton $popup
+                    if ($item) { return $item }
+                }
+            }
+        } 10 'Mister Download Manager was not found in the Extensions menu of this Edge profile.'
+    }
+    Invoke-MdmControl $extension
 }
 
 function Get-MdmItems {
@@ -251,6 +301,20 @@ function Close-MdmCompletion([uri]$SelectedUri, [string]$CompletedPath) {
     }
 }
 
+function Test-MdmMediaAddress([uri]$Address, [uri]$SelectedUri) {
+    if ($Address -eq $SelectedUri) { return $true }
+    if ($Address.GetLeftPart([UriPartial]::Path) -cne $SelectedUri.GetLeftPart([UriPartial]::Path)) {
+        return $false
+    }
+    # The current extension can append its page video ID when handing off to MDM.
+    $marker = "__vid=$videoId"
+    $actual = $Address.Query.TrimStart('?').Split('&')
+    $expected = $SelectedUri.Query.TrimStart('?').Split('&')
+    if ($marker -notin $actual -and $marker -notin $expected) { return $false }
+    return (($actual.Where({ $_ -cne $marker }) -join '&') -ceq
+        ($expected.Where({ $_ -cne $marker }) -join '&'))
+}
+
 function Test-DialogDownload($Dialog, [uri]$SelectedUri, [string]$CompletedPath) {
     if ($Dialog.Current.Name -match '^(Duplicate download link|ลิงก์ดาวน์โหลดซ้ำ)') { return $true }
     $resourceMatches = $false
@@ -274,7 +338,7 @@ function Test-DialogDownload($Dialog, [uri]$SelectedUri, [string]$CompletedPath)
             }
             $address = $null
             if ([uri]::TryCreate($value, [UriKind]::Absolute, [ref]$address)) {
-                if ($address -eq $SelectedUri) { return $true }
+                if (Test-MdmMediaAddress $address $SelectedUri) { return $true }
                 if ($expectedName -and $SelectedUri.AbsolutePath.Length -gt 30 -and
                     $address.Authority -eq $SelectedUri.Authority -and
                     $address.AbsolutePath -ceq $SelectedUri.AbsolutePath) { $resourceMatches = $true }
@@ -375,6 +439,21 @@ function Join-DouyinTracks([string]$VideoPath, [string]$AudioPath, [string]$Outp
     if ($LASTEXITCODE -ne 0) { throw 'FFmpeg could not combine the source tracks.' }
 }
 
+function Save-MdmDirectMedia([uri]$Media, [string]$SavePath, [string]$Label) {
+    if ($Media.Scheme -ne 'https' -or $Media.UserInfo) {
+        throw 'The selected source must be HTTPS and contain no credentials.'
+    }
+    Write-Host "Downloading the verified $Label track with MDM CLI."
+    $lines = & $DirectMdmCli get --direct --json -o $SavePath -H "Referer: $pageReferer" $Media.AbsoluteUri 2>&1
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0 -or -not (Test-Path -LiteralPath $SavePath -PathType Leaf)) {
+        $reason = $lines | Select-Object -Last 1
+        $safeReason = ([string]$reason) -replace 'https?://[^\s"<>]+', '[URL]'
+        throw "MDM CLI could not complete the $Label download (exit $exitCode). $safeReason"
+    }
+    Get-Item -LiteralPath $SavePath
+}
+
 function Select-EdgeMedia($Window, $Primary) {
     $rows = @(Get-MediaRows $Window)
     $audio = @()
@@ -384,6 +463,11 @@ function Select-EdgeMedia($Window, $Primary) {
         if ($item.Kind -eq 'video' -and $item.Seconds -gt 0 -and $primaryDuration -gt 0 -and
             [math]::Abs($item.Seconds - $primaryDuration) -gt 2) { continue }
         $media = Read-Media $item.Uri.AbsoluteUri -Remote
+        if ($item.Uri -eq $Primary.Uri -and (-not $media -or -not $media.Video -or $media.Duration -le 0)) {
+            # The extension can show an audio-only MP4 under the video badge.
+            # Use the embedded player if the selected primary item has no verified picture.
+            return
+        }
         if (-not $media -or $media.Duration -le 0) { continue }
         if ($item.Uri -eq $Primary.Uri) { $primaryDuration = $media.Duration }
         if ($media.Video -and $media.Audio -and $primaryDuration -gt 0 -and
@@ -402,7 +486,7 @@ function Select-EdgeMedia($Window, $Primary) {
 }
 
 function Wait-MdmDownload([uri]$Uri, $PreviousIds, [string]$Label, [string]$SavePath, [scriptblock]$OnAccepted) {
-    $monitor = @{ Status = ''; Handled = @{}; Accepted = $false; UnexpectedSince = $null }
+    $monitor = @{ Status = ''; Handled = @{}; Accepted = $false }
     Wait-MdmValue {
         foreach ($dialog in Get-MdmDialogs) {
             $key = "$($dialog.Current.NativeWindowHandle):$($dialog.Current.Name)"
@@ -413,7 +497,7 @@ function Wait-MdmDownload([uri]$Uri, $PreviousIds, [string]$Label, [string]$Save
             }
         }
         $job = Get-MdmItems | Where-Object {
-            $_.id -notin $PreviousIds -and $_.url -and [uri]$_.url -eq $Uri
+            $_.id -notin $PreviousIds -and $_.url -and (Test-MdmMediaAddress ([uri]$_.url) $Uri)
         } | Select-Object -First 1
         if (-not $job) { return }
         if ($job.status -ne $monitor.Status) {
@@ -421,15 +505,6 @@ function Wait-MdmDownload([uri]$Uri, $PreviousIds, [string]$Label, [string]$Save
             Write-Host "MDM status ($Label): $($job.status)"
         }
         if ($job.status -match 'Error|Failed|Cancelled') { throw "MDM stopped the $Label download: $($job.status)." }
-        if ($SavePath -and $job.dest -ne $SavePath) {
-            if ($job.status -eq 'Complete') {
-                if (-not $monitor.UnexpectedSince) { $monitor.UnexpectedSince = Get-Date }
-                if (((Get-Date) - $monitor.UnexpectedSince).TotalSeconds -gt 12) {
-                    throw 'MDM finished outside the project path. The download confirmation dialog must be enabled to set Save As.'
-                }
-            }
-            return
-        }
         if ($OnAccepted -and -not $monitor.Accepted) {
             $monitor.Accepted = $true
             & $OnAccepted
@@ -439,6 +514,17 @@ function Wait-MdmDownload([uri]$Uri, $PreviousIds, [string]$Label, [string]$Save
             if ($file -and -not $file.PSIsContainer -and $file.Length -gt 0 -and
                 (!$job.size -or $file.Length -eq $job.size)) {
                 Close-MdmCompletion $Uri $file.FullName
+                if ($SavePath -and $file.FullName -ne $SavePath) {
+                    $staged = "$SavePath.$([guid]::NewGuid().ToString('N')).partial"
+                    try {
+                        [IO.File]::Copy($file.FullName, $staged)
+                        [IO.File]::Move($staged, $SavePath)
+                    } finally {
+                        if ([IO.File]::Exists($staged)) { [IO.File]::Delete($staged) }
+                    }
+                    Write-Host "Copied the completed MDM $Label download to the project."
+                    return Get-Item -LiteralPath $SavePath
+                }
                 return $file
             }
         }
@@ -451,12 +537,9 @@ function Receive-EdgeAudio($Window, $AudioRow, [string]$SavePath, [switch]$Embed
         throw 'The active Edge tab changed before the source audio could be sent.'
     }
     [void][MdmEdgeWindow]::Activate($Window.Current.NativeWindowHandle)
-    if (-not $Window.FindFirst($descendants, $listCondition)) {
-        $button = Find-ExtensionButton $Window
-        if (-not $button) { throw 'Open the MDM extension on the Douyin tab to select the source audio.' }
-        Invoke-MdmControl $button
-    }
+    if (-not (Show-MdmPageMedia $Window)) { Open-MdmPopup $Window }
     $current = Wait-MdmValue {
+        [void](Show-MdmPageMedia $Window)
         Get-MediaRows $Window | Where-Object Uri -eq $AudioRow.Uri | Select-Object -First 1
     } 12 'Edge stopped listing the matching source audio track.'
     $oldIds = @(Get-MdmItems | Select-Object -ExpandProperty id)
@@ -517,38 +600,26 @@ function Complete-EdgeHandoff([int]$ActiveHandle, [switch]$Embedded) {
 }
 
 function Get-PrimaryEdgeMp4($Window, [switch]$Embedded) {
-    $browserPid = $Window.Current.ProcessId
     [void][MdmEdgeWindow]::Activate($Window.Current.NativeWindowHandle)
-    $selected = Find-FullMp4 $Window
-    if ($selected) { return $selected }
-    $extension = Find-ExtensionButton $Window
-    if (-not $extension) {
-        $extensions = @(Find-Button $Window '^(Extensions|ส่วนขยาย)(\s|$)') | Select-Object -First 1
-        if (-not $extensions) { throw 'The Extensions toolbar control was not found in Edge.' }
-        Invoke-MdmControl $extensions
-        $extension = Wait-MdmValue {
-            foreach ($popup in Get-AppWindows 'msedge') {
-                if ($popup.Current.ProcessId -eq $browserPid) {
-                    $item = @(Find-Button $popup '^Mister Download Manager(\b|$)') | Select-Object -First 1
-                    if ($item) { return $item }
-                }
-            }
-        } 10 'Mister Download Manager was not found in the Extensions menu of this Edge profile.'
-    }
     for ($attempt = 0; $attempt -lt 4; $attempt++) {
         $active = Get-ClipWindow -Embedded:$Embedded
         if (-not $active -or $active.Current.NativeWindowHandle -ne $Window.Current.NativeWindowHandle) { return }
-        if ($Window.FindFirst($descendants, $listCondition)) {
-            Invoke-MdmControl $extension
-            Start-Sleep -Milliseconds 500
+        if (-not (Show-MdmPageMedia $Window)) {
+            $play = @(Find-Button $Window '^(Play|播放|เริ่มเล่น)( video)?$' | Where-Object { -not $_.Current.IsOffscreen })
+            if ($play.Count -eq 1) { Invoke-MdmControl $play[0] }
+            Open-MdmPopup $Window
         }
-        $play = @(Find-Button $Window '^(Play|播放|เริ่มเล่น)( video)?$' | Where-Object { -not $_.Current.IsOffscreen })
-        if ($play.Count -eq 1) { Invoke-MdmControl $play[0] }
-        if ($attempt) { Start-Sleep -Seconds 3 }
-        Invoke-MdmControl $extension
         if ($attempt -eq 0) { Write-Host 'Opened the MDM extension. Waiting for the full MP4.' }
-        $selected = Wait-MdmValue { Find-FullMp4 $Window } 6 ''
+        $selected = Wait-MdmValue {
+            [void](Show-MdmPageMedia $Window)
+            Find-FullMp4 $Window
+        } 6 ''
         if ($selected) { return $selected }
+        if ($attempt -lt 3) {
+            $extension = @(Find-ExtensionButton $Window) | Where-Object { $_.Current.AutomationId -eq 'view_1013' }
+            if ($extension -and (Show-MdmPageMedia $Window)) { Invoke-MdmControl $extension }
+            Start-Sleep -Seconds 2
+        }
     }
     Find-FullMp4 $Window -AllowSizeFallback
 }
@@ -581,10 +652,18 @@ $audioRow = $null
 $usingEmbed = $false
 $activeHandle = 0
 $ownedEdgeWindows = [Collections.Generic.List[hashtable]]::new()
-if (@(Get-MdmDialogs).Count) {
+if (-not $DirectMdmCli -and @(Get-MdmDialogs).Count) {
     throw 'MDM already has a download confirmation open. Finish or cancel that dialog before starting another.'
 }
-$window = if (-not $PreviouslyDetectedMp4) { Get-ClipWindow }
+$window = if ($PreferEmbeddedPlayer) {
+    $embed = Get-DouyinEmbeddedPlayer
+    if (-not $embed) { throw 'The official Douyin player is not available for this clip.' }
+    $usingEmbed = $true
+    $pageReferer = $embed
+    Write-Host 'Opening the official Douyin player for this clip.'
+    $embeddedWindow = Get-ClipWindow -Embedded
+    if ($embeddedWindow) { $embeddedWindow } else { Open-ScriptEdgePlayer $embed -Embedded }
+} elseif (-not $PreviouslyDetectedMp4) { Get-ClipWindow }
 if (-not $window) {
     if ($PreviouslyDetectedMp4) {
         Write-Host 'Opening the previously detected MP4 in a new tab in the regular Edge profile.'
@@ -593,13 +672,13 @@ if (-not $window) {
         Write-Host 'Opening the requested clip in a separate window in the regular Edge profile.'
         $window = Open-ScriptEdgePlayer $clip
     }
-} else {
+} elseif (-not $usingEmbed) {
     Write-Host 'Using the currently open Douyin tab in the regular Edge profile.'
 }
 if (-not $PreviouslyDetectedMp4) {
-    $primary = Get-PrimaryEdgeMp4 $window
+    $primary = Get-PrimaryEdgeMp4 $window -Embedded:$usingEmbed
     $plan = if ($primary) { Select-EdgeMedia $window $primary }
-    if (-not $plan.HasAudio) {
+    if (-not $plan.HasAudio -and -not $usingEmbed) {
         $embed = Get-DouyinEmbeddedPlayer
         if ($embed) {
             Write-Host 'The regular clip page did not expose a verified audio track. Opening the official Douyin player for this clip.'
@@ -629,13 +708,22 @@ if (-not $PreviouslyDetectedMp4) {
         throw 'The active Edge tab changed before the MP4 could be sent.'
     }
     $activeHandle = $window.Current.NativeWindowHandle
-    Invoke-MdmControl $selected.Button
-    Write-Host 'Sent the selected MP4 to Mister Download Manager.'
+    if ($DirectMdmCli) {
+        if (-not $plan.HasAudio) { throw 'Edge did not expose verified audio for this video.' }
+    } else {
+        Invoke-MdmControl $selected.Button
+        Write-Host 'Sent the selected MP4 to Mister Download Manager.'
+    }
 }
 $closeBrowser = { Complete-EdgeHandoff $activeHandle -Embedded:$usingEmbed }
 $onVideoAccepted = if (-not $audioRow) { $closeBrowser }
 $videoSavePath = if ($audioRow) { "$trackPrefix.video.mp4" } else { $saved }
-$downloadFile = Wait-MdmDownload $selectedUri $knownIds 'video' $videoSavePath $onVideoAccepted
+$downloadFile = if ($DirectMdmCli) {
+    if ($onVideoAccepted) { & $onVideoAccepted }
+    Save-MdmDirectMedia $selectedUri "$trackPrefix.video.mp4" 'video'
+} else {
+    Wait-MdmDownload $selectedUri $knownIds 'video' $videoSavePath $onVideoAccepted
+}
 $videoInfo = Read-Media $downloadFile.FullName
 if (-not $videoInfo -or -not $videoInfo.Video) {
     throw 'The completed download could not be verified as a video.'
@@ -651,7 +739,12 @@ $stagedMp4 = $null
 try {
     $outputFile = $downloadFile.FullName
     if (-not $videoInfo.Audio) {
-        $audioFile = Receive-EdgeAudio $window $audioRow -SavePath "$trackPrefix.audio.m4a" -Embedded:$usingEmbed -OnAccepted $closeBrowser
+        $audioFile = if ($DirectMdmCli) {
+            & $closeBrowser
+            Save-MdmDirectMedia $audioRow.Uri "$trackPrefix.audio.m4a" 'audio'
+        } else {
+            Receive-EdgeAudio $window $audioRow -SavePath "$trackPrefix.audio.m4a" -Embedded:$usingEmbed -OnAccepted $closeBrowser
+        }
         $stagedMp4 = "$trackPrefix.merged.mp4"
         Join-DouyinTracks $downloadFile.FullName $audioFile.FullName $stagedMp4
         $outputFile = $stagedMp4

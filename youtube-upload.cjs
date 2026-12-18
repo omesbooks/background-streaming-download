@@ -46,7 +46,21 @@ function validateSession(location) {
   return url.href;
 }
 
+function sourceCredit(clip) {
+  return clip.sourceType === 'viralhog'
+    ? { name: 'ViralHog', url: `https://viralhog.com/watch/file/${clip.source}` }
+    : { name: 'Douyin', url: `https://www.douyin.com/video/${clip.source}` };
+}
+
+function sourceKey(clip) {
+  return `${clip.sourceType ?? 'douyin'}-${clip.source}`;
+}
+
 async function beginUpload(request, clip, length, privacy) {
+  const credit = sourceCredit(clip);
+  const description = [clip.description, `ต้นฉบับจาก ${credit.name}\n${credit.url}`];
+  if (clip.hashtags) description.push(clip.hashtags.join(' '));
+  const audioLanguage = clip.defaultAudioLanguage ?? (clip.sourceType === 'viralhog' ? undefined : 'zh');
   const response = await request(`${api}${uploadPath}?part=snippet,status&uploadType=resumable`, {
     method: 'POST',
     headers: {
@@ -57,10 +71,11 @@ async function beginUpload(request, clip, length, privacy) {
     body: JSON.stringify({
       snippet: {
         title: clip.title,
-        description: `${clip.description}\n\nต้นฉบับจาก Douyin\nhttps://www.douyin.com/video/${clip.source}`,
+        description: description.join('\n\n'),
         categoryId: '22',
         defaultLanguage: 'th',
-        defaultAudioLanguage: 'zh',
+        ...(audioLanguage ? { defaultAudioLanguage: audioLanguage } : {}),
+        ...(clip.tags ? { tags: clip.tags } : {}),
       },
       status: { privacyStatus: privacy, selfDeclaredMadeForKids: false },
     }),
@@ -109,7 +124,7 @@ async function sendVideo(request, session, bytes, resume) {
   throw new Error('Upload outcome is pending. Rerun to resume the existing upload session.');
 }
 
-async function getStatus(request, id, channelId, privacy) {
+async function getStatus(request, id, channelId, privacy, clip, verifyMetadata) {
   const url = new URL('/youtube/v3/videos', api);
   url.search = new URLSearchParams({ part: 'snippet,status,processingDetails', id });
   const body = await readResponse(await request(url));
@@ -123,9 +138,20 @@ async function getStatus(request, id, channelId, privacy) {
     privacy: video.status.privacyStatus,
     uploadStatus: video.status.uploadStatus,
     processingStatus: video.processingDetails?.processingStatus,
+    tagCount: video.snippet.tags?.length ?? 0,
   }));
   if (video.status.privacyStatus !== privacy) {
     throw new Error(`YouTube did not confirm the requested ${privacy} visibility for ${id}.`);
+  }
+  const processed = video.status.uploadStatus === 'processed' || video.processingDetails?.processingStatus === 'succeeded';
+  if (verifyMetadata && processed) {
+    const savedTags = new Set(video.snippet.tags ?? []);
+    const description = video.snippet.description ?? '';
+    if (!description.includes(sourceCredit(clip).url) ||
+        (clip.hashtags && description.trimEnd().split(/\r?\n/u).at(-1) !== clip.hashtags.join(' ')) ||
+        (clip.tags && (savedTags.size !== clip.tags.length || clip.tags.some(tag => !savedTags.has(tag))))) {
+      throw new Error(`YouTube metadata for ${id} differs from the source credit, tags or hashtags in the manifest.`);
+    }
   }
 }
 
@@ -135,13 +161,28 @@ async function loadClips(manifest) {
     !clip || typeof clip.file !== 'string' || !/^[\w.-]+\.mp4$/i.test(clip.file) ||
     typeof clip.title !== 'string' || !clip.title.trim() || [...clip.title].length > 100 ||
     typeof clip.description !== 'string' || typeof clip.source !== 'string' ||
-    !/^\d{16,20}$/.test(clip.source)
+    (clip.sourceType === 'viralhog' ? !/^\d{1,24}$/.test(clip.source)
+      : ![undefined, 'douyin'].includes(clip.sourceType) || !/^\d{16,20}$/.test(clip.source))
   )) {
-    throw new Error('Expected entries with a local MP4 filename, title, description, and Douyin video ID.');
+    throw new Error('Expected entries with a local MP4 filename, title, description, and Douyin or ViralHog video ID.');
   }
   if (new Set(entries.map(clip => clip.file.toLowerCase())).size !== entries.length ||
-      new Set(entries.map(clip => clip.source)).size !== entries.length) {
-    throw new Error('The batch includes a duplicate file or Douyin source.');
+      new Set(entries.map(sourceKey)).size !== entries.length) {
+    throw new Error('The batch includes a duplicate file or source.');
+  }
+  if (entries.some(({ tags }) => tags !== undefined && (
+    !Array.isArray(tags) || !tags.length || tags.some(tag => typeof tag !== 'string' || !tag.trim() || tag !== tag.trim() || /[,<>\r\n]/u.test(tag)) ||
+    new Set(tags.map(tag => tag.toLowerCase())).size !== tags.length ||
+    tags.reduce((length, tag) => length + [...tag].length + (/\s/u.test(tag) ? 2 : 0), tags.length - 1) > 500
+  ))) throw new Error('Use unique, non-empty tags within YouTube’s 500-character limit.');
+  if (entries.some(({ hashtags }) => hashtags !== undefined && (
+    !Array.isArray(hashtags) || !hashtags.length || hashtags.length > 60 ||
+    hashtags.some(tag => typeof tag !== 'string' || !/^#[\p{L}\p{M}\p{N}_]+$/u.test(tag)) ||
+    new Set(hashtags.map(tag => tag.toLowerCase())).size !== hashtags.length
+  ))) throw new Error('Use unique hashtags beginning with # and containing no spaces.');
+  if (entries.some(({ defaultAudioLanguage }) => defaultAudioLanguage !== undefined &&
+    (typeof defaultAudioLanguage !== 'string' || !/^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/u.test(defaultAudioLanguage)))) {
+    throw new Error('Use a valid audio language code.');
   }
   return entries;
 }
@@ -166,7 +207,7 @@ async function runBatch({ channelId, accessToken, stateDir, checkOnly, manifest,
   const lock = await open(lockPath, 'wx');
   try {
     for (const { clip, bytes, hash } of files) {
-      const stateFile = path.join(stateDir, `${channelId}-douyin-${clip.source}.json`);
+      const stateFile = path.join(stateDir, `${channelId}-${sourceKey(clip)}.json`);
       let state = await loadState(stateFile);
       if (!state.id && !checkOnly) {
         if (state.session && state.privacy !== privacy) {
@@ -187,7 +228,7 @@ async function runBatch({ channelId, accessToken, stateDir, checkOnly, manifest,
         await saveState(stateFile, state);
       }
       if (state.id) {
-        await getStatus(request, state.id, channelId, privacy);
+        await getStatus(request, state.id, channelId, privacy, clip, checkOnly);
       } else {
         console.log(`No completed upload recorded for ${clip.file}.`);
       }

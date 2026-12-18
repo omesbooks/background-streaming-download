@@ -8,23 +8,20 @@ param(
 
     [string]$Destination = (Join-Path $PSScriptRoot 'downloads'),
 
-    [string]$EdgeProfile
+    [string]$EdgeProfile,
+
+    [string]$MdmCli
 )
 
 $ErrorActionPreference = 'Stop'
-if (-not $IsWindows) {
-    throw 'This download step requires Windows and an interactive Edge session.'
-}
 if ($PSCmdlet.ParameterSetName -eq 'ByList') {
     $Url = @(Get-Content -LiteralPath $UrlList | ForEach-Object { $_.Trim() } |
         Where-Object { $_ -and -not $_.StartsWith('#') })
 }
 if (-not $Url.Count) { throw 'No Douyin links were supplied.' }
 
-$Destination = [IO.Path]::GetFullPath($Destination)
-[void][IO.Directory]::CreateDirectory($Destination)
-foreach ($link in $Url) {
-    $arguments = @{ Url = $link; Destination = $Destination }
-    if ($EdgeProfile) { $arguments.EdgeProfile = $EdgeProfile }
-    & (Join-Path $PSScriptRoot 'Download-DouyinFromEdge.ps1') @arguments
-}
+$arguments = @{ Url = $Url; Destination = $Destination }
+if ($MdmCli) { $arguments.MdmCli = $MdmCli }
+if ($EdgeProfile) { $arguments.DouyinProfile = $EdgeProfile } else { $arguments.Background = $true }
+& (Join-Path $PSScriptRoot 'Download-MdmFiles.ps1') @arguments
+if ($LASTEXITCODE) { exit $LASTEXITCODE }

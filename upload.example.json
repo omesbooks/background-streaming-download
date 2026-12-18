@@ -3,6 +3,14 @@
     "file": "clip-01.mp4",
     "title": "ชื่อคลิปภาษาไทย",
     "description": "คำอธิบายคลิป",
+    "sourceType": "douyin",
     "source": "1234567890123456789"
+  },
+  {
+    "file": "clip-02.mp4",
+    "title": "ชื่อคลิป ViralHog ภาษาไทย",
+    "description": "คำอธิบายคลิป",
+    "sourceType": "viralhog",
+    "source": "123456789"
   }
 ]
