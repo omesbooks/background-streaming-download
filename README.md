@@ -1,4 +1,4 @@
-# Douyin Shorts Workflow
+# Background Streaming Download
 
 ชุดงานสำหรับ Windows แบ่งเป็นสี่ขั้นที่รันและตรวจผลแยกกันได้ คัดคลิปมาแรงจาก Douyin และ ViralHog ดาวน์โหลดเบื้องหลังผ่าน Mister Download Manager CLI ตัดต่อพร้อมซับไทย แล้วอัปโหลดเข้า YouTube ของผู้ทดลอง
 
